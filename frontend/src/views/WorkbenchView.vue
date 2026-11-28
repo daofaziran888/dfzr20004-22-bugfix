@@ -28,6 +28,63 @@
       </span>
     </p>
 
+    <!-- 航线模块：按指定过航时刻研判安全原因单 -->
+    <section v-if="meta.key === 'route'" class="safety-panel" data-testid="safety-panel">
+      <h3>航线安全原因单（按过航时刻研判）</h3>
+      <form class="filter-bar" @submit.prevent="loadSafety">
+        <label class="filter-item">
+          <span>航线ID</span>
+          <input v-model="safetyForm.routeId" data-testid="safety-route-id" placeholder="如 1" required />
+        </label>
+        <label class="filter-item">
+          <span>过航时刻</span>
+          <input v-model="safetyForm.moment" data-testid="safety-moment" placeholder="2026-03-03T08:00" required />
+        </label>
+        <button class="btn" data-testid="safety-query" type="submit">研判查询</button>
+        <button class="btn ghost" type="button" @click="issueReceipt">出具原因单</button>
+        <button class="btn ghost" type="button" @click="loadHistory">查到期历史</button>
+      </form>
+      <p v-if="safetyMessage" class="error-text" data-testid="safety-message">{{ safetyMessage }}</p>
+      <article v-if="safetyResult" class="safety-result" data-testid="safety-result">
+        <p>
+          研判时刻：{{ safetyResult.moment }}｜
+          <strong :class="safetyResult.decision === '可通行' ? 'pass' : 'block'">
+            通行判断：{{ safetyResult.decision }}
+          </strong>
+          ｜风险标记：{{ safetyResult.risk_flag }}｜依据批次：{{ safetyResult.basis_batch }}
+        </p>
+        <ul class="reason-list">
+          <li v-for="(reason, index) in safetyResult.warnings" :key="index">{{ reason }}</li>
+          <li v-if="!safetyResult.warnings.length" class="pass">无禁限航及其他安全风险，可通行</li>
+        </ul>
+        <p class="ban-buckets">
+          生效中 {{ safetyResult.active_bans.length }} 条 ｜
+          已到期（仅历史）{{ safetyResult.expired_bans.length }} 条 ｜
+          未生效 {{ safetyResult.upcoming_bans.length }} 条
+        </p>
+      </article>
+    </section>
+
+    <!-- 出发时段模块：查占用与候补能否办理 -->
+    <section v-if="meta.key === 'departure_slot'" class="safety-panel" data-testid="slot-panel">
+      <h3>出发时段占用与候补查询</h3>
+      <form class="filter-bar" @submit.prevent="loadOccupancy">
+        <label class="filter-item">
+          <span>时段名称</span>
+          <input v-model="slotQuery" data-testid="slot-query" placeholder="如 SLOT-X" required />
+        </label>
+        <button class="btn" type="submit">查询占用</button>
+      </form>
+      <article v-if="occupancyResult" class="safety-result" data-testid="slot-result">
+        <p>{{ occupancyResult.message }}</p>
+        <p>
+          占用：{{ occupancyResult.occupied ? '是' : '否' }} ｜
+          候补数量：{{ occupancyResult.waiting_count }} ｜
+          候补船能否办理：{{ occupancyResult.standby_can_apply ? '可以' : '暂不可以' }}
+        </p>
+      </article>
+    </section>
+
     <form class="filter-bar" @submit.prevent="reload">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
@@ -108,8 +165,32 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
-import { fetchJson } from '@/api/client'
+import {
+  fetchBanHistory,
+  fetchRouteSafety,
+  fetchSlotOccupancy,
+  issueSafetyReceipt,
+} from '@/api/safety-service'
 import type { EntryRow } from '@/data/types'
+
+type SafetyResult = {
+  moment: string
+  decision: string
+  risk_flag: string
+  basis_batch: string
+  warnings: string[]
+  active_bans: EntryRow[]
+  expired_bans: EntryRow[]
+  upcoming_bans: EntryRow[]
+}
+
+type OccupancyResult = {
+  slot_name: string
+  occupied: boolean
+  waiting_count: number
+  standby_can_apply: boolean
+  message: string
+}
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -142,26 +223,64 @@ const refFieldMap: Record<string, string[]> = {
   incident_log: ['voyage_id', 'route_id'],
   discharge: ['voyage_id', 'cargo_manifest_id'],
   season_ban: ['route_id'],
+  ban_review: ['route_id', 'voyage_id'],
+  departure_slot: ['voyage_id'],
 }
 const refFields = computed(() => refFieldMap[meta.key] ?? [])
 
-// Pipeline 面板
-const pipelineLabels: Record<string, { label: string; path: string }> = {
-  voyage: { label: '航次全程跟踪', path: '/api/pipeline/voyage/' },
-  vessel: { label: '船舶运营全景', path: '/api/pipeline/vessel/' },
-  cargo_damage: { label: '货损追溯链', path: '/api/pipeline/damage/' },
-  route: { label: '航线安全状态', path: '/api/pipeline/route/' },
-  cargo_manifest: { label: '运单装卸核验', path: '/api/pipeline/manifest/' },
+// 航线安全原因单面板状态
+const safetyForm = ref({ routeId: '', moment: '' })
+const safetyResult = ref<SafetyResult | null>(null)
+const safetyMessage = ref('')
+
+// 出发时段占用查询状态
+const slotQuery = ref('')
+const occupancyResult = ref<OccupancyResult | null>(null)
+
+async function loadSafety() {
+  safetyMessage.value = ''
+  try {
+    safetyResult.value = await fetchRouteSafety(Number(safetyForm.value.routeId), safetyForm.value.moment)
+  } catch (error) {
+    safetyResult.value = null
+    safetyMessage.value = error instanceof Error ? error.message : '研判失败'
+  }
 }
 
-async function loadPipeline(row: EntryRow) {
-  const info = pipelineLabels[meta.key]
-  if (!info) return
+async function issueReceipt() {
+  safetyMessage.value = ''
   try {
-    pipelineData.value = await fetchJson(`${info.path}${row.id}/full-track`)
-    showPipeline.value = true
-  } catch {
-    pipelineData.value = null
+    const receipt = await issueSafetyReceipt(
+      Number(safetyForm.value.routeId),
+      safetyForm.value.moment,
+    )
+    safetyResult.value = receipt
+    safetyMessage.value = `已出具安全原因单 ${receipt['研判编号']}，通行判断：${receipt.decision}`
+    await reload()
+  } catch (error) {
+    safetyMessage.value = error instanceof Error ? error.message : '出具原因单失败'
+  }
+}
+
+async function loadHistory() {
+  safetyMessage.value = ''
+  try {
+    const history = await fetchBanHistory(
+      Number(safetyForm.value.routeId),
+      safetyForm.value.moment,
+    )
+    safetyMessage.value = `已到期禁令 ${history.expired_bans.length} 条（仅历史回查，不构成阻断）；生效中 ${history.active_bans.length} 条`
+  } catch (error) {
+    safetyMessage.value = error instanceof Error ? error.message : '历史查询失败'
+  }
+}
+
+async function loadOccupancy() {
+  try {
+    occupancyResult.value = await fetchSlotOccupancy(slotQuery.value)
+  } catch (error) {
+    occupancyResult.value = null
+    errorMessage.value = error instanceof Error ? error.message : '占用查询失败'
   }
 }
 
@@ -171,16 +290,11 @@ function openCreate() {
   showCreate.value = true
 }
 
-// 覆盖原 runAction 以显示 pipeline 提示
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
-    // 执行成功后尝试刷新 pipeline 数据
-    if (pipelineLabels[meta.key]) {
-      await loadPipeline(row)
-    }
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
@@ -246,4 +360,36 @@ onMounted(reload)
 </script>
 
 <style scoped>
+.safety-panel {
+  border: 1px solid var(--border-color, #d0d7de);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  background: #f8fafc;
+}
+
+.safety-result {
+  margin-top: 8px;
+  padding: 8px 12px;
+  background: #fff;
+  border-radius: 6px;
+}
+
+.reason-list {
+  margin: 8px 0;
+  padding-left: 18px;
+}
+
+.pass {
+  color: #1a7f37;
+}
+
+.block {
+  color: #cf222e;
+}
+
+.ban-buckets {
+  color: #57606a;
+  font-size: 13px;
+}
 </style>
